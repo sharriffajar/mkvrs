@@ -1,0 +1,6 @@
+/target
+*.so
+*.so.*
+*.o
+*.a
+/tmp

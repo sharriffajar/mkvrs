@@ -1,0 +1,17 @@
+[package]
+name = "mkvrs-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C ABI shared library for mkvrs Matroska and WebM muxer/demuxer"
+
+[lib]
+name = "mkvrs"
+crate-type = ["cdylib"]
+
+[dependencies]
+mkvrs-core = { path = "../mkvrs-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mkvrs EBML Inspector</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070709;
+      --surface: #111116;
+      --border: #252530;
+      --text: #e6e6ee;
+      --muted: #8b8b9e;
+      --accent: #6ea8fe;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      padding: 2rem;
+    }
+    main { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 0.4rem; letter-spacing: -0.02em; }
+    p.sub { color: var(--muted); margin: 0 0 1.5rem; font-size: 0.9rem; }
+    .drop {
+      border: 1px dashed var(--border);
+      background: var(--surface);
+      padding: 2rem;
+      border-radius: 10px;
+      text-align: center;
+      cursor: pointer;
+      margin-bottom: 1.25rem;
+    }
+    .drop.over { border-color: var(--accent); }
+    input[type="file"] { display: none; }
+    pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      overflow: auto;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      min-height: 220px;
+      white-space: pre-wrap;
+    }
+    .status { color: var(--muted); font-size: 0.82rem; margin-bottom: 0.6rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>mkvrs EBML / Matroska / WebM Inspector</h1>
+    <p class="sub">Zero-dependency pure-Rust WebAssembly parser running locally in your browser.</p>
+    <div id="drop" class="drop">
+      Drop a <code>.mkv</code> or <code>.webm</code> file here, or click to select one.
+      <input id="file" type="file" accept=".mkv,.webm,.mka,.mks,video/x-matroska,video/webm" />
+    </div>
+    <div id="status" class="status">Loading mkvrs_web.wasm...</div>
+    <pre id="output">No file inspected yet.</pre>
+  </main>
+  <script>
+    const statusEl = document.getElementById("status");
+    const outputEl = document.getElementById("output");
+    const dropEl = document.getElementById("drop");
+    const fileEl = document.getElementById("file");
+    let wasm = null;
+
+    async function init() {
+      const resp = await fetch("./mkvrs_web.wasm");
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      wasm = instance.exports;
+      statusEl.textContent = "Ready. Select a Matroska or WebM file.";
+    }
+
+    function inspectBuffer(buf, name) {
+      if (!wasm) return;
+      const data = new Uint8Array(buf);
+      const ptr = wasm.alloc(data.length);
+      new Uint8Array(wasm.memory.buffer, ptr, data.length).set(data);
+      const code = wasm.inspect_mkv(ptr, data.length);
+      wasm.dealloc(ptr, data.length);
+
+      const rPtr = wasm.inspect_ptr();
+      const rLen = wasm.inspect_len();
+      const text = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, rPtr, rLen));
+      outputEl.textContent = text;
+      statusEl.textContent = code === 0
+        ? `Inspected ${name} (${data.length.toLocaleString()} bytes)`
+        : `Failed to inspect ${name} (code ${code})`;
+    }
+
+    async function handleFile(f) {
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      inspectBuffer(buf, f.name);
+    }
+
+    dropEl.addEventListener("click", () => fileEl.click());
+    dropEl.addEventListener("dragover", (e) => { e.preventDefault(); dropEl.classList.add("over"); });
+    dropEl.addEventListener("dragleave", () => dropEl.classList.remove("over"));
+    dropEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropEl.classList.remove("over");
+      handleFile(e.dataTransfer.files[0]);
+    });
+    fileEl.addEventListener("change", (e) => handleFile(e.target.files[0]));
+    init().catch((err) => { statusEl.textContent = "WASM load error: " + err; });
+  </script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[package]
+name = "mkvrs-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Minimal WebAssembly Matroska and WebM EBML inspector"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mkvrs-core = { path = "../mkvrs-core" }
+
+[lints]
+workspace = true
