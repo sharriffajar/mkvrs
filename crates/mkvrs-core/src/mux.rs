@@ -1,9 +1,9 @@
 //! Clean-room Matroska and WebM muxer.
 
 use crate::ebml::{
-    id_to_minimal_bytes, patch_vint_size_8, write_bytes_element, write_element_id,
-    write_float64_element, write_master_element, write_str_element, write_uint_element,
-    write_vint_size, write_vint_size_fixed,
+    encode_vint_size, id_to_minimal_bytes, patch_vint_size_8, write_bytes_element,
+    write_element_id, write_float64_element, write_master_element, write_str_element,
+    write_uint_element, write_vint_size, write_vint_size_fixed,
 };
 use crate::error::MkvError;
 use crate::ids;
@@ -134,14 +134,25 @@ impl Muxer {
         let cue_track = first_video_track.unwrap_or(self.tracks[0].number);
 
         let mut packets = self.packets;
-        packets.sort_by_key(|p| (p.timestamp_ns, p.track_number));
+        let already_sorted = packets.windows(2).all(|w| {
+            (w[0].timestamp_ns, w[0].track_number) <= (w[1].timestamp_ns, w[1].track_number)
+        });
+        if !already_sorted {
+            packets.sort_by_key(|p| (p.timestamp_ns, p.track_number));
+        }
+
+        let total_payload_bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let estimated_clusters = total_payload_bytes
+            .saturating_add(packets.len().saturating_mul(12))
+            .saturating_add(64);
 
         let scale = i128::from(self.config.timecode_scale);
         let max_cluster_ticks = ((u128::from(self.config.max_cluster_duration_ms) * 1_000_000)
             / u128::from(self.config.timecode_scale))
         .max(1) as u64;
 
-        let mut clusters_buf = Vec::new();
+        let mut clusters_buf = Vec::with_capacity(estimated_clusters);
+        let mut cluster_payload = Vec::with_capacity(estimated_clusters.min(256 * 1024));
         let mut cue_entries: Vec<(u64, u64, u64)> = Vec::new(); // (time_ticks, track, rel_cluster_pos)
 
         let mut i = 0usize;
@@ -149,7 +160,7 @@ impl Muxer {
             let cluster_start_tick = packet_tick(&packets[i], scale);
             let cluster_rel_offset = clusters_buf.len() as u64;
 
-            let mut cluster_payload = Vec::new();
+            cluster_payload.clear();
             write_uint_element(&mut cluster_payload, ids::TIMESTAMP, cluster_start_tick)?;
 
             let mut recorded_cue = false;
@@ -225,6 +236,9 @@ impl Muxer {
         };
         debug_assert_eq!(final_seek_head.len(), seek_head_len);
 
+        out.reserve(
+            final_seek_head.len() + info_elem.len() + tracks_elem.len() + clusters_buf.len() + 256,
+        );
         out.extend_from_slice(&final_seek_head);
         let _ = seek_head_start;
         out.extend_from_slice(&info_elem);
@@ -397,10 +411,11 @@ fn build_tracks_element(tracks: &[Track], is_webm: bool) -> Result<Vec<u8>, MkvE
     Ok(out)
 }
 
+#[inline]
 fn write_simple_block(out: &mut Vec<u8>, pkt: &Packet, rel_ts: i16) -> Result<(), MkvError> {
-    let mut track_vint = Vec::with_capacity(8);
-    write_vint_size(&mut track_vint, pkt.track_number)?;
-    let body_len = track_vint.len() + 3 + pkt.data.len();
+    let mut track_buf = [0u8; 8];
+    let track_len = encode_vint_size(pkt.track_number, &mut track_buf)?;
+    let body_len = track_len + 3 + pkt.data.len();
 
     let mut flags: u8 = 0;
     if pkt.is_keyframe {
@@ -413,9 +428,13 @@ fn write_simple_block(out: &mut Vec<u8>, pkt: &Packet, rel_ts: i16) -> Result<()
         flags |= 0x01;
     }
 
-    write_element_id(out, ids::SIMPLE_BLOCK)?;
-    write_vint_size(out, body_len as u64)?;
-    out.extend_from_slice(&track_vint);
+    let mut size_buf = [0u8; 8];
+    let size_len = encode_vint_size(body_len as u64, &mut size_buf)?;
+
+    out.reserve(1 + size_len + body_len);
+    out.push(ids::SIMPLE_BLOCK as u8);
+    out.extend_from_slice(&size_buf[..size_len]);
+    out.extend_from_slice(&track_buf[..track_len]);
     out.extend_from_slice(&rel_ts.to_be_bytes());
     out.push(flags);
     out.extend_from_slice(&pkt.data);

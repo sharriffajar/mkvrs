@@ -9,8 +9,14 @@ use mkvrs::{demux, remux, DocType, MuxerConfig, TrackType};
 
 const MKV_PATH: &str = "/tmp/mkvrs_parity_h264_aac.mkv";
 const MKV_REMUX_PATH: &str = "/tmp/mkvrs_parity_h264_aac_remux.mkv";
+const MKV_BF_PATH: &str = "/tmp/mkvrs_parity_h264_bf2_aac.mkv";
+const MKV_BF_REMUX_PATH: &str = "/tmp/mkvrs_parity_h264_bf2_aac_remux.mkv";
+const MKV_HEVC_PATH: &str = "/tmp/mkvrs_parity_hevc_ac3.mkv";
+const MKV_HEVC_REMUX_PATH: &str = "/tmp/mkvrs_parity_hevc_ac3_remux.mkv";
 const WEBM_PATH: &str = "/tmp/mkvrs_parity_vp9_opus.webm";
 const WEBM_REMUX_PATH: &str = "/tmp/mkvrs_parity_vp9_opus_remux.webm";
+const WEBM_AV1_PATH: &str = "/tmp/mkvrs_parity_av1_opus.webm";
+const WEBM_AV1_REMUX_PATH: &str = "/tmp/mkvrs_parity_av1_opus_remux.webm";
 
 fn run_cmd(prog: &str, args: &[&str]) -> String {
     let out = Command::new(prog)
@@ -36,7 +42,14 @@ fn run_cmd(prog: &str, args: &[&str]) -> String {
 
 fn ffprobe_warnings(path: &str) -> String {
     let out = Command::new("ffprobe")
-        .args(["-v", "warning", "-show_format", "-show_streams", path])
+        .args([
+            "-v",
+            "warning",
+            "-show_format",
+            "-show_streams",
+            "-show_packets",
+            path,
+        ])
         .output()
         .expect("ffprobe failed");
     assert!(
@@ -80,7 +93,18 @@ fn ffprobe_packet_count(path: &str) -> usize {
 }
 
 fn cleanup() {
-    for p in [MKV_PATH, MKV_REMUX_PATH, WEBM_PATH, WEBM_REMUX_PATH] {
+    for p in [
+        MKV_PATH,
+        MKV_REMUX_PATH,
+        MKV_BF_PATH,
+        MKV_BF_REMUX_PATH,
+        MKV_HEVC_PATH,
+        MKV_HEVC_REMUX_PATH,
+        WEBM_PATH,
+        WEBM_REMUX_PATH,
+        WEBM_AV1_PATH,
+        WEBM_AV1_REMUX_PATH,
+    ] {
         if Path::new(p).exists() {
             let _ = fs::remove_file(p);
         }
@@ -263,21 +287,147 @@ fn main() {
         ],
     );
 
+    // Generate real 4s H.264 with B-frames (-bf 2) + AAC MKV
+    run_cmd(
+        "ffmpeg",
+        &[
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=160x120:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "2",
+            "-g",
+            "15",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "64k",
+            MKV_BF_PATH,
+        ],
+    );
+
+    // Generate real 4s HEVC + AC-3 MKV
+    run_cmd(
+        "ffmpeg",
+        &[
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=160x120:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4:sample_rate=48000",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "ac3",
+            "-ac",
+            "2",
+            "-b:a",
+            "96k",
+            MKV_HEVC_PATH,
+        ],
+    );
+
+    // Generate real 3s AV1 + Opus WebM if libsvtav1 is available
+    let encoders = run_cmd("ffmpeg", &["-hide_banner", "-encoders"]);
+    let has_svtav1 = encoders.contains("libsvtav1");
+    if has_svtav1 {
+        run_cmd(
+            "ffmpeg",
+            &[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=160x120:rate=15",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3:sample_rate=48000",
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "libopus",
+                "-ac",
+                "2",
+                "-b:a",
+                "48k",
+                WEBM_AV1_PATH,
+            ],
+        );
+    }
+
     let res = std::panic::catch_unwind(|| {
         test_container(
-            "MKV (H.264 + AAC)",
+            "MKV (H.264 + AAC, 2s)",
             MKV_PATH,
             MKV_REMUX_PATH,
             DocType::Matroska,
             &["V_MPEG4/ISO/AVC", "A_AAC"],
         );
         test_container(
-            "WebM (VP9 + Opus)",
+            "MKV (H.264 B-frames -bf 2 + AAC, 4s)",
+            MKV_BF_PATH,
+            MKV_BF_REMUX_PATH,
+            DocType::Matroska,
+            &["V_MPEG4/ISO/AVC", "A_AAC"],
+        );
+        test_container(
+            "MKV (HEVC + AC-3, 4s)",
+            MKV_HEVC_PATH,
+            MKV_HEVC_REMUX_PATH,
+            DocType::Matroska,
+            &["V_MPEGH/ISO/HEVC", "A_AC3"],
+        );
+        test_container(
+            "WebM (VP9 + Opus, 2s)",
             WEBM_PATH,
             WEBM_REMUX_PATH,
             DocType::WebM,
             &["V_VP9", "A_OPUS"],
         );
+        if has_svtav1 {
+            test_container(
+                "WebM (AV1 + Opus, 3s)",
+                WEBM_AV1_PATH,
+                WEBM_AV1_REMUX_PATH,
+                DocType::WebM,
+                &["V_AV1", "A_OPUS"],
+            );
+        }
     });
 
     cleanup();

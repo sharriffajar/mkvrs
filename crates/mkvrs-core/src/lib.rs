@@ -178,9 +178,9 @@ mod tests {
             ..DemuxLimits::default()
         };
 
-        // 25,000+ malformed fuzz iterations including truncated headers, absurd VINTs, 0-size loops.
+        // 40,000 malformed fuzz iterations including truncated headers, absurd VINTs, 0-size loops.
         let mut buf = Vec::with_capacity(128);
-        for iter in 0..25_500u32 {
+        for iter in 0..40_000u32 {
             buf.clear();
             let mode = iter % 5;
             match mode {
@@ -238,5 +238,213 @@ mod tests {
             }
             let _ = demux_with_limits(&buf, &limits);
         }
+    }
+
+    #[test]
+    fn edge_case_unknown_size_segment_and_cluster() {
+        let mut file = Vec::new();
+        // EBML header with DocType = "matroska"
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+        write_master_element(&mut file, ids::EBML, &ebml_hdr).unwrap();
+
+        // Unknown-size Segment
+        write_element_id(&mut file, ids::SEGMENT).unwrap();
+        write_unknown_size(&mut file);
+
+        // Unknown-size Cluster
+        write_element_id(&mut file, ids::CLUSTER).unwrap();
+        write_unknown_size(&mut file);
+        write_uint_element(&mut file, ids::TIMESTAMP, 1000).unwrap();
+
+        // One SimpleBlock inside unknown-size Cluster
+        let mut sb = Vec::new();
+        write_vint_size(&mut sb, 1).unwrap();
+        sb.extend_from_slice(&0i16.to_be_bytes());
+        sb.push(0x80);
+        sb.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        write_element_id(&mut file, ids::SIMPLE_BLOCK).unwrap();
+        write_vint_size(&mut file, sb.len() as u64).unwrap();
+        file.extend_from_slice(&sb);
+
+        // Terminated cleanly by a Cues element (Segment child)
+        let mut cues = Vec::new();
+        write_uint_element(&mut cues, ids::CUE_TIME, 1000).unwrap();
+        let mut cue_point = Vec::new();
+        write_master_element(&mut cue_point, ids::CUE_POINT, &cues).unwrap();
+        write_master_element(&mut file, ids::CUES, &cue_point).unwrap();
+
+        let parsed = demux(&file).unwrap();
+        assert_eq!(parsed.packets.len(), 1);
+        assert_eq!(parsed.packets[0].timestamp_ns, 1_000_000_000);
+        assert_eq!(parsed.packets[0].data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn edge_case_zero_size_elements() {
+        let mut file = Vec::new();
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+        write_master_element(&mut file, ids::EBML, &ebml_hdr).unwrap();
+
+        let mut seg = Vec::new();
+        // 0-size Void, Info, Tracks, Cluster, Cues, Tags
+        for &id in &[
+            ids::VOID,
+            ids::INFO,
+            ids::TRACKS,
+            ids::CLUSTER,
+            ids::CUES,
+            ids::TAGS,
+        ] {
+            write_element_id(&mut seg, id).unwrap();
+            seg.push(0x80); // size 0
+        }
+        write_master_element(&mut file, ids::SEGMENT, &seg).unwrap();
+
+        let parsed = demux(&file).unwrap();
+        assert!(parsed.tracks.is_empty());
+        assert!(parsed.packets.is_empty());
+    }
+
+    #[test]
+    fn edge_case_truncated_block_group_and_simple_block() {
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+
+        // Truncated SimpleBlock (only 2 bytes after track VINT)
+        let mut file1 = Vec::new();
+        write_master_element(&mut file1, ids::EBML, &ebml_hdr).unwrap();
+        let mut cluster1 = Vec::new();
+        write_element_id(&mut cluster1, ids::SIMPLE_BLOCK).unwrap();
+        write_vint_size(&mut cluster1, 3).unwrap();
+        cluster1.extend_from_slice(&[0x81, 0x00, 0x01]);
+        let mut seg1 = Vec::new();
+        write_master_element(&mut seg1, ids::CLUSTER, &cluster1).unwrap();
+        write_master_element(&mut file1, ids::SEGMENT, &seg1).unwrap();
+        assert_eq!(demux(&file1), Err(MkvError::UnexpectedEof));
+
+        // Truncated BlockGroup (size claims 10 bytes, only 4 present)
+        let mut file2 = Vec::new();
+        write_master_element(&mut file2, ids::EBML, &ebml_hdr).unwrap();
+        let mut cluster2 = Vec::new();
+        write_element_id(&mut cluster2, ids::BLOCK_GROUP).unwrap();
+        write_vint_size(&mut cluster2, 10).unwrap();
+        cluster2.extend_from_slice(&[0xA1, 0x84, 0x81, 0x00]);
+        let mut seg2 = Vec::new();
+        write_master_element(&mut seg2, ids::CLUSTER, &cluster2).unwrap();
+        write_master_element(&mut file2, ids::SEGMENT, &seg2).unwrap();
+        assert_eq!(demux(&file2), Err(MkvError::UnexpectedEof));
+    }
+
+    #[test]
+    fn edge_case_timecode_scale_zero() {
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+        let mut info = Vec::new();
+        write_uint_element(&mut info, ids::TIMECODE_SCALE, 0).unwrap();
+        let mut seg = Vec::new();
+        write_master_element(&mut seg, ids::INFO, &info).unwrap();
+        let mut file = Vec::new();
+        write_master_element(&mut file, ids::EBML, &ebml_hdr).unwrap();
+        write_master_element(&mut file, ids::SEGMENT, &seg).unwrap();
+        assert_eq!(demux(&file), Err(MkvError::InvalidTimestamp));
+
+        let mut muxer = Muxer::new(MuxerConfig {
+            timecode_scale: 0,
+            ..MuxerConfig::default()
+        });
+        muxer
+            .add_track(Track::new(1, TrackType::Video, "V_VP9"))
+            .unwrap();
+        assert_eq!(muxer.finish(), Err(MkvError::InvalidTimestamp));
+    }
+
+    #[test]
+    fn edge_case_absurd_vint_sizes() {
+        // Huge 8-byte EBML element size (0x01FF_FFFF_FFFF_FFFE)
+        let huge = [
+            0x1A, 0x45, 0xDF, 0xA3, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+        ];
+        assert_eq!(demux(&huge), Err(MkvError::ElementTooLarge));
+
+        // write_vint_size rejects u64::MAX without panicking
+        let mut out = Vec::new();
+        assert_eq!(
+            write_vint_size(&mut out, u64::MAX),
+            Err(MkvError::ElementTooLarge)
+        );
+    }
+
+    #[test]
+    fn edge_case_nested_depth_over_16() {
+        // Wrap 24 nested Segment master elements (exceeds default max_depth = 16).
+        let mut nested = Vec::new();
+        write_uint_element(&mut nested, ids::TIMESTAMP, 42).unwrap();
+        for _ in 0..24 {
+            let mut outer = Vec::new();
+            write_master_element(&mut outer, ids::SEGMENT, &nested).unwrap();
+            nested = outer;
+        }
+        let nodes = inspect_ebml(&nested, 1000).unwrap();
+        assert!(!nodes.is_empty());
+        assert!(nodes.iter().all(|n| n.depth <= 16));
+    }
+
+    #[test]
+    fn edge_case_negative_relative_timestamp() {
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+
+        let mut cluster = Vec::new();
+        write_uint_element(&mut cluster, ids::TIMESTAMP, 100).unwrap();
+        let mut sb = Vec::new();
+        write_vint_size(&mut sb, 1).unwrap();
+        sb.extend_from_slice(&(-25i16).to_be_bytes());
+        sb.push(0x00);
+        sb.extend_from_slice(&[0xAA, 0xBB]);
+        write_element_id(&mut cluster, ids::SIMPLE_BLOCK).unwrap();
+        write_vint_size(&mut cluster, sb.len() as u64).unwrap();
+        cluster.extend_from_slice(&sb);
+
+        let mut seg = Vec::new();
+        write_master_element(&mut seg, ids::CLUSTER, &cluster).unwrap();
+        let mut file = Vec::new();
+        write_master_element(&mut file, ids::EBML, &ebml_hdr).unwrap();
+        write_master_element(&mut file, ids::SEGMENT, &seg).unwrap();
+
+        let parsed = demux(&file).unwrap();
+        assert_eq!(parsed.packets.len(), 1);
+        assert_eq!(parsed.packets[0].relative_timestamp, -25);
+        assert_eq!(parsed.packets[0].timestamp_ns, 75_000_000);
+    }
+
+    #[test]
+    fn edge_case_ebml_lacing_single_frame() {
+        let mut ebml_hdr = Vec::new();
+        write_str_element(&mut ebml_hdr, ids::DOC_TYPE, "matroska").unwrap();
+
+        let mut cluster = Vec::new();
+        write_uint_element(&mut cluster, ids::TIMESTAMP, 0).unwrap();
+        let mut sb = Vec::new();
+        write_vint_size(&mut sb, 1).unwrap();
+        sb.extend_from_slice(&0i16.to_be_bytes());
+        sb.push(3 << 1); // EBML lacing
+        sb.push(0); // frame_count - 1 == 0 => 1 frame (no lace sizes)
+        sb.extend_from_slice(&[1, 2, 3, 4, 5]);
+        write_element_id(&mut cluster, ids::SIMPLE_BLOCK).unwrap();
+        write_vint_size(&mut cluster, sb.len() as u64).unwrap();
+        cluster.extend_from_slice(&sb);
+
+        let mut seg = Vec::new();
+        write_master_element(&mut seg, ids::CLUSTER, &cluster).unwrap();
+        let mut file = Vec::new();
+        write_master_element(&mut file, ids::EBML, &ebml_hdr).unwrap();
+        write_master_element(&mut file, ids::SEGMENT, &seg).unwrap();
+
+        let parsed = demux(&file).unwrap();
+        assert_eq!(parsed.packets.len(), 1);
+        assert_eq!(parsed.packets[0].lacing, Lacing::Ebml);
+        assert_eq!(parsed.packets[0].data, vec![1, 2, 3, 4, 5]);
     }
 }

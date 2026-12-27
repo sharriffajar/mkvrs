@@ -79,7 +79,8 @@ pub fn demux_with_limits(data: &[u8], limits: &DemuxLimits) -> Result<MatroskaFi
     let mut seek_head = Vec::new();
     let mut info = SegmentInfo::default();
     let mut tracks = Vec::new();
-    let mut packets = Vec::new();
+    let estimated_packets = (data.len() / 512).min(limits.max_packets).min(4096);
+    let mut packets = Vec::with_capacity(estimated_packets);
     let mut cues = Vec::new();
     let mut tags = Vec::new();
 
@@ -730,22 +731,116 @@ fn decode_block(
     let timestamp_ns = i64::try_from(abs_ns_128).map_err(|_| MkvError::InvalidTimestamp)?;
 
     let body = &payload[header_end..];
-    let (lacing, frame_slices) = match lacing_bits {
-        0 => (Lacing::None, vec![body]),
-        1 => (Lacing::Xiph, decode_xiph_lacing(body, limits)?),
-        2 => (Lacing::Fixed, decode_fixed_lacing(body, limits)?),
-        3 => (Lacing::Ebml, decode_ebml_lacing(body, limits)?),
-        _ => return Err(MkvError::InvalidLacing),
-    };
-
-    for slice in frame_slices {
-        if packets.len() >= limits.max_packets {
-            return Err(MkvError::LimitExceeded);
+    match lacing_bits {
+        0 => {
+            if packets.len() >= limits.max_packets {
+                return Err(MkvError::LimitExceeded);
+            }
+            packets.push(Packet {
+                track_number,
+                timestamp_ns,
+                relative_timestamp: rel_ts,
+                duration_ns,
+                is_keyframe,
+                is_discardable,
+                is_invisible,
+                lacing: Lacing::None,
+                data: body.to_vec(),
+            });
         }
+        1 => {
+            let frame_slices = decode_xiph_lacing(body, limits)?;
+            push_laced_packets(
+                packets,
+                limits,
+                track_number,
+                timestamp_ns,
+                rel_ts,
+                duration_ns,
+                is_keyframe,
+                is_discardable,
+                is_invisible,
+                Lacing::Xiph,
+                frame_slices,
+            )?;
+        }
+        2 => {
+            if body.is_empty() {
+                return Err(MkvError::InvalidLacing);
+            }
+            let frame_count = usize::from(body[0]) + 1;
+            if frame_count > limits.max_laced_frames {
+                return Err(MkvError::InvalidLacing);
+            }
+            let data = &body[1..];
+            if !data.len().is_multiple_of(frame_count) {
+                return Err(MkvError::InvalidLacing);
+            }
+            let frame_sz = data.len() / frame_count;
+            let mut offset = 0usize;
+            for _ in 0..frame_count {
+                if packets.len() >= limits.max_packets {
+                    return Err(MkvError::LimitExceeded);
+                }
+                let end = offset + frame_sz;
+                packets.push(Packet {
+                    track_number,
+                    timestamp_ns,
+                    relative_timestamp: rel_ts,
+                    duration_ns,
+                    is_keyframe,
+                    is_discardable,
+                    is_invisible,
+                    lacing: Lacing::Fixed,
+                    data: data[offset..end].to_vec(),
+                });
+                offset = end;
+            }
+        }
+        3 => {
+            let frame_slices = decode_ebml_lacing(body, limits)?;
+            push_laced_packets(
+                packets,
+                limits,
+                track_number,
+                timestamp_ns,
+                rel_ts,
+                duration_ns,
+                is_keyframe,
+                is_discardable,
+                is_invisible,
+                Lacing::Ebml,
+                frame_slices,
+            )?;
+        }
+        _ => return Err(MkvError::InvalidLacing),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_laced_packets(
+    packets: &mut Vec<Packet>,
+    limits: &DemuxLimits,
+    track_number: u64,
+    timestamp_ns: i64,
+    relative_timestamp: i16,
+    duration_ns: Option<u64>,
+    is_keyframe: bool,
+    is_discardable: bool,
+    is_invisible: bool,
+    lacing: Lacing,
+    frame_slices: Vec<&[u8]>,
+) -> Result<(), MkvError> {
+    if packets.len().saturating_add(frame_slices.len()) > limits.max_packets {
+        return Err(MkvError::LimitExceeded);
+    }
+    for slice in frame_slices {
         packets.push(Packet {
             track_number,
             timestamp_ns,
-            relative_timestamp: rel_ts,
+            relative_timestamp,
             duration_ns,
             is_keyframe,
             is_discardable,
@@ -795,26 +890,6 @@ fn decode_xiph_lacing<'a>(body: &'a [u8], limits: &DemuxLimits) -> Result<Vec<&'
     slice_frames(&body[data_start..], &sizes)
 }
 
-fn decode_fixed_lacing<'a>(
-    body: &'a [u8],
-    limits: &DemuxLimits,
-) -> Result<Vec<&'a [u8]>, MkvError> {
-    if body.is_empty() {
-        return Err(MkvError::InvalidLacing);
-    }
-    let frame_count = usize::from(body[0]) + 1;
-    if frame_count > limits.max_laced_frames {
-        return Err(MkvError::InvalidLacing);
-    }
-    let data = &body[1..];
-    if !data.len().is_multiple_of(frame_count) {
-        return Err(MkvError::InvalidLacing);
-    }
-    let frame_sz = data.len() / frame_count;
-    let sizes = vec![frame_sz; frame_count];
-    slice_frames(data, &sizes)
-}
-
 fn decode_ebml_lacing<'a>(body: &'a [u8], limits: &DemuxLimits) -> Result<Vec<&'a [u8]>, MkvError> {
     if body.is_empty() {
         return Err(MkvError::InvalidLacing);
@@ -822,6 +897,9 @@ fn decode_ebml_lacing<'a>(body: &'a [u8], limits: &DemuxLimits) -> Result<Vec<&'
     let frame_count = usize::from(body[0]) + 1;
     if frame_count > limits.max_laced_frames {
         return Err(MkvError::InvalidLacing);
+    }
+    if frame_count == 1 {
+        return Ok(vec![&body[1..]]);
     }
     let mut pos = 1usize;
     let mut sizes = Vec::with_capacity(frame_count);

@@ -42,21 +42,36 @@ fn vint_length(first: u8) -> Result<usize, MkvError> {
 }
 
 /// Reads an EBML element ID (1..=8 bytes, preserving marker bit).
+#[inline]
 pub fn read_element_id(data: &[u8], pos: usize) -> Result<(u64, usize), MkvError> {
     let first = *data.get(pos).ok_or(MkvError::UnexpectedEof)?;
+    if first & 0x80 != 0 {
+        if first == 0x80 || first == 0xFF {
+            return Err(MkvError::InvalidElementId);
+        }
+        return Ok((u64::from(first), 1));
+    }
     let len = vint_length(first)?;
     let end = pos.checked_add(len).ok_or(MkvError::ElementTooLarge)?;
     if end > data.len() {
         return Err(MkvError::UnexpectedEof);
     }
-    let mut id: u64 = 0;
-    for &b in &data[pos..end] {
-        id = (id << 8) | u64::from(b);
-    }
-    // RFC 8794: IDs with all value bits 0 or all value bits 1 are invalid (length > 1).
+    let bytes = &data[pos..end];
+    let id = match len {
+        2 => u64::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+        3 => (u64::from(bytes[0]) << 16) | (u64::from(bytes[1]) << 8) | u64::from(bytes[2]),
+        4 => u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        _ => {
+            let mut acc: u64 = 0;
+            for &b in bytes {
+                acc = (acc << 8) | u64::from(b);
+            }
+            acc
+        }
+    };
+    // RFC 8794: IDs with all value bits 0 are invalid.
     let value_bits_mask = (1u64 << (7 * len)) - 1;
-    let value = id & value_bits_mask;
-    if value == 0 || (len == 1 && first == 0xFF) {
+    if id & value_bits_mask == 0 {
         return Err(MkvError::InvalidElementId);
     }
     Ok((id, len))
@@ -64,18 +79,41 @@ pub fn read_element_id(data: &[u8], pos: usize) -> Result<(u64, usize), MkvError
 
 /// Reads an EBML element data size (1..=8 bytes, stripping marker bit).
 /// Returns `Ok((None, len))` when all value bits are 1 (unknown size).
+#[inline]
 pub fn read_vint_size(data: &[u8], pos: usize) -> Result<(Option<u64>, usize), MkvError> {
     let first = *data.get(pos).ok_or(MkvError::UnexpectedEof)?;
+    if first & 0x80 != 0 {
+        let val = first & 0x7F;
+        return if val == 0x7F {
+            Ok((None, 1))
+        } else {
+            Ok((Some(u64::from(val)), 1))
+        };
+    }
     let len = vint_length(first)?;
     let end = pos.checked_add(len).ok_or(MkvError::ElementTooLarge)?;
     if end > data.len() {
         return Err(MkvError::UnexpectedEof);
     }
-    let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
-    let mut val = u64::from(first & mask);
-    for &b in &data[pos + 1..end] {
-        val = (val << 8) | u64::from(b);
-    }
+    let bytes = &data[pos..end];
+    let val = match len {
+        2 => (u64::from(bytes[0] & 0x3F) << 8) | u64::from(bytes[1]),
+        3 => (u64::from(bytes[0] & 0x1F) << 16) | (u64::from(bytes[1]) << 8) | u64::from(bytes[2]),
+        4 => {
+            (u64::from(bytes[0] & 0x0F) << 24)
+                | (u64::from(bytes[1]) << 16)
+                | (u64::from(bytes[2]) << 8)
+                | u64::from(bytes[3])
+        }
+        _ => {
+            let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
+            let mut acc = u64::from(bytes[0] & mask);
+            for &b in &bytes[1..] {
+                acc = (acc << 8) | u64::from(b);
+            }
+            acc
+        }
+    };
     let all_ones = (1u64 << (7 * len)) - 1;
     if val == all_ones {
         Ok((None, len))
@@ -85,18 +123,29 @@ pub fn read_vint_size(data: &[u8], pos: usize) -> Result<(Option<u64>, usize), M
 }
 
 /// Reads an unsigned VINT value (used for EBML lacing initial frame size).
+#[inline]
 pub fn read_vint_uint(data: &[u8], pos: usize) -> Result<(u64, usize), MkvError> {
     let first = *data.get(pos).ok_or(MkvError::UnexpectedEof)?;
+    if first & 0x80 != 0 {
+        return Ok((u64::from(first & 0x7F), 1));
+    }
     let len = vint_length(first)?;
     let end = pos.checked_add(len).ok_or(MkvError::ElementTooLarge)?;
     if end > data.len() {
         return Err(MkvError::UnexpectedEof);
     }
-    let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
-    let mut val = u64::from(first & mask);
-    for &b in &data[pos + 1..end] {
-        val = (val << 8) | u64::from(b);
-    }
+    let bytes = &data[pos..end];
+    let val = match len {
+        2 => (u64::from(bytes[0] & 0x3F) << 8) | u64::from(bytes[1]),
+        _ => {
+            let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
+            let mut acc = u64::from(bytes[0] & mask);
+            for &b in &bytes[1..] {
+                acc = (acc << 8) | u64::from(b);
+            }
+            acc
+        }
+    };
     Ok((val, len))
 }
 
@@ -111,6 +160,7 @@ pub fn read_vint_sint(data: &[u8], pos: usize) -> Result<(i64, usize), MkvError>
 }
 
 /// Reads a complete EBML element header (ID + size) within `data[..limit]`.
+#[inline]
 pub fn read_element_header(
     data: &[u8],
     pos: usize,
@@ -121,42 +171,63 @@ pub fn read_element_header(
     }
     let slice = &data[..limit];
     let (id, id_len) = read_element_id(slice, pos)?;
-    let size_pos = pos.checked_add(id_len).ok_or(MkvError::ElementTooLarge)?;
+    let size_pos = pos + id_len;
     let (size, size_len) = read_vint_size(slice, size_pos)?;
-    let header_len = id_len
-        .checked_add(size_len)
-        .ok_or(MkvError::ElementTooLarge)?;
     Ok(ElementHeader {
         offset: pos,
         id,
         size,
-        header_len,
+        header_len: id_len + size_len,
     })
 }
 
 /// Encodes an EBML element ID (preserving its marker bit) into `out`.
+#[inline]
 pub fn write_element_id(out: &mut Vec<u8>, id: u64) -> Result<(), MkvError> {
     if id == 0 {
         return Err(MkvError::InvalidElementId);
     }
+    let start = (id.leading_zeros() / 8) as usize;
     let bytes = id.to_be_bytes();
-    let start = bytes
-        .iter()
-        .position(|&b| b != 0)
-        .ok_or(MkvError::InvalidElementId)?;
     out.extend_from_slice(&bytes[start..]);
     Ok(())
 }
 
+/// Encodes an EBML element size into a stack buffer and returns the written slice length.
+#[inline]
+pub fn encode_vint_size(size: u64, buf: &mut [u8; 8]) -> Result<usize, MkvError> {
+    let width = if size <= (1u64 << 7) - 2 {
+        1
+    } else if size <= (1u64 << 14) - 2 {
+        2
+    } else if size <= (1u64 << 21) - 2 {
+        3
+    } else if size <= (1u64 << 28) - 2 {
+        4
+    } else if size <= (1u64 << 35) - 2 {
+        5
+    } else if size <= (1u64 << 42) - 2 {
+        6
+    } else if size <= (1u64 << 49) - 2 {
+        7
+    } else if size <= (1u64 << 56) - 2 {
+        8
+    } else {
+        return Err(MkvError::ElementTooLarge);
+    };
+    let encoded = (1u64 << (7 * width)) | size;
+    let bytes = encoded.to_be_bytes();
+    buf[..width].copy_from_slice(&bytes[8 - width..]);
+    Ok(width)
+}
+
 /// Encodes an EBML element size using the shortest valid VINT representation.
+#[inline]
 pub fn write_vint_size(out: &mut Vec<u8>, size: u64) -> Result<(), MkvError> {
-    for len in 1..=MAX_VINT_LEN {
-        let max_val = (1u64 << (7 * len)) - 2; // reserve all-1s for unknown size
-        if size <= max_val {
-            return write_vint_size_fixed(out, size, len);
-        }
-    }
-    Err(MkvError::ElementTooLarge)
+    let mut buf = [0u8; 8];
+    let len = encode_vint_size(size, &mut buf)?;
+    out.extend_from_slice(&buf[..len]);
+    Ok(())
 }
 
 /// Encodes an EBML element size using an exact fixed VINT width (`1..=8`).
@@ -264,16 +335,17 @@ pub fn read_ascii(slice: &[u8]) -> Result<String, MkvError> {
 }
 
 /// Writes an EBML unsigned integer element with minimal payload bytes.
+#[inline]
 pub fn write_uint_element(out: &mut Vec<u8>, id: u64, val: u64) -> Result<(), MkvError> {
     write_element_id(out, id)?;
     let bytes = val.to_be_bytes();
     let start = if val == 0 {
         7
     } else {
-        bytes.iter().position(|&b| b != 0).unwrap_or(7)
+        (val.leading_zeros() / 8) as usize
     };
     let payload = &bytes[start..];
-    write_vint_size(out, payload.len() as u64)?;
+    out.push(0x80 | (payload.len() as u8));
     out.extend_from_slice(payload);
     Ok(())
 }
