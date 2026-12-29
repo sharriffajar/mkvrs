@@ -197,10 +197,6 @@ impl Muxer {
                 i += 1;
             }
 
-            if self.config.write_cues && !recorded_cue {
-                cue_entries.push((cluster_start_tick, cue_track, cluster_rel_offset));
-            }
-
             write_master_element(&mut clusters_buf, ids::CLUSTER, &cluster_payload)?;
         }
 
@@ -280,10 +276,27 @@ fn compute_duration_ticks(packets: &[Packet], timecode_scale: u64) -> Option<f64
         return None;
     }
     let scale = i128::from(timecode_scale);
-    let max_end_ns = packets
-        .iter()
-        .map(|p| i128::from(p.timestamp_ns) + i128::from(p.duration_ns.unwrap_or(0)))
-        .max()?;
+    let mut max_end_ns = i128::MIN;
+    for (idx, p) in packets.iter().enumerate() {
+        let end_ns = match p.duration_ns {
+            Some(dur) => i128::from(p.timestamp_ns) + i128::from(dur),
+            None => {
+                // Fall back to the previous packet's timestamp delta on the same track.
+                let fallback_dur = packets[..idx]
+                    .iter()
+                    .rev()
+                    .find(|prev| {
+                        prev.track_number == p.track_number && prev.timestamp_ns < p.timestamp_ns
+                    })
+                    .map(|prev| i128::from(p.timestamp_ns) - i128::from(prev.timestamp_ns))
+                    .unwrap_or(0);
+                i128::from(p.timestamp_ns) + fallback_dur
+            }
+        };
+        if end_ns > max_end_ns {
+            max_end_ns = end_ns;
+        }
+    }
     if max_end_ns <= 0 {
         return Some(0.0);
     }
@@ -439,4 +452,53 @@ fn write_simple_block(out: &mut Vec<u8>, pkt: &Packet, rel_ts: i16) -> Result<()
     out.push(flags);
     out.extend_from_slice(&pkt.data);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demux::demux;
+    use crate::types::{Lacing, TrackType, VideoInfo};
+
+    #[test]
+    fn no_cue_for_non_keyframe_cluster_and_duration_uses_last_delta() {
+        let mut muxer = Muxer::new(MuxerConfig::webm());
+        let mut vtrack = Track::new(1, TrackType::Video, "V_VP9");
+        vtrack.video = Some(VideoInfo {
+            pixel_width: 64,
+            pixel_height: 64,
+            display_width: None,
+            display_height: None,
+            alpha_mode: None,
+        });
+        muxer.add_track(vtrack).unwrap();
+        // Deliberately non-keyframe packets with missing duration_ns.
+        for ts_ms in [0_i64, 40, 110] {
+            muxer
+                .add_packet(Packet {
+                    track_number: 1,
+                    timestamp_ns: ts_ms * 1_000_000,
+                    relative_timestamp: 0,
+                    duration_ns: None,
+                    is_keyframe: false,
+                    is_invisible: false,
+                    is_discardable: false,
+                    lacing: Lacing::None,
+                    data: vec![0x80, 0x00, 0x00, 0x00],
+                })
+                .unwrap();
+        }
+        let bytes = muxer.finish().unwrap();
+        let parsed = demux(&bytes).unwrap();
+        assert!(
+            parsed.cues.is_empty(),
+            "non-keyframe cluster must not emit a cue entry"
+        );
+        // Last delta = 110 - 40 = 70 ms -> duration = 110 + 70 = 180 ms.
+        let dur = parsed.info.duration.expect("duration should be present");
+        assert!(
+            (dur - 180.0).abs() < 1e-6,
+            "expected duration 180.0 ms, got {dur}"
+        );
+    }
 }
